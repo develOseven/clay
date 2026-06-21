@@ -1413,6 +1413,14 @@ Controls how final width and height of element are calculated. The same configur
 
 <img width="1141" alt="Screenshot 2024-08-22 at 2 19 04 PM" src="https://github.com/user-attachments/assets/a26074ff-f155-4d35-9ca4-9278a64aac00">
 
+---
+
+**`.flow`** - `bool`
+
+`CLAY(CLAY_ID("Element"), { .layout = { .flow = true } })`
+
+Make children wrap like text.
+
 
 **Example Usage**
 

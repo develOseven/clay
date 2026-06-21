@@ -355,6 +355,7 @@ typedef struct Clay_LayoutConfig {
     uint16_t childGap; // Controls the gap in pixels between child elements along the layout axis (horizontal gap for LEFT_TO_RIGHT, vertical gap for TOP_TO_BOTTOM).
     Clay_ChildAlignment childAlignment; // Controls how child elements are aligned on each axis.
     Clay_LayoutDirection layoutDirection; // Controls the direction in which child elements will be automatically laid out.
+    bool flow;
 } Clay_LayoutConfig;
 
 CLAY__WRAPPER_STRUCT(Clay_LayoutConfig);
@@ -488,6 +489,8 @@ typedef CLAY_PACKED_ENUM {
     CLAY_ATTACH_TO_ELEMENT_WITH_ID,
     // Attaches this floating element to the root of the layout, which combined with the .offset field provides functionality similar to "absolute positioning".
     CLAY_ATTACH_TO_ROOT,
+    // Attaches this floating element to an element in a truncated flow if any, doesn't draw if the flow isn't truncated.
+    CLAY_ATTACH_TO_TRUNCATED_FLOW_ELEMENT,
 } Clay_FloatingAttachToElement;
 
 // Controls whether or not a floating element is clipped to the same clipping rectangle as the element it's attached to.
@@ -525,6 +528,7 @@ typedef struct Clay_FloatingElementConfig {
     // CLAY_ATTACH_TO_PARENT - Attaches this floating element to its parent, positioned based on the .attachPoints and .offset fields.
     // CLAY_ATTACH_TO_ELEMENT_WITH_ID - Attaches this floating element to an element with a specific ID, specified with the .parentId field. positioned based on the .attachPoints and .offset fields.
     // CLAY_ATTACH_TO_ROOT - Attaches this floating element to the root of the layout, which combined with the .offset field provides functionality similar to "absolute positioning".
+    // CLAY_ATTACH_TO_TRUNCATED_FLOW_ELEMENT - Attaches this floating element to an element in a truncated flow if any, doesn't draw if the flow isn't truncated.
     Clay_FloatingAttachToElement attachTo;
     // Controls whether or not a floating element is clipped to the same clipping rectangle as the element it's attached to.
     // CLAY_CLIP_TO_NONE (default) - The floating element does not inherit clipping.
@@ -1263,6 +1267,8 @@ typedef struct Clay_LayoutElement {
     // True if the element is currently in an exit transition, and is "synthetic"
     // i.e. data was retained from previous frames
     bool exiting;
+    float breakFlowOffset;
+    uint32_t truncatedFlowElementId;
 } Clay_LayoutElement;
 
 CLAY__ARRAY_DEFINE(Clay_LayoutElement, Clay_LayoutElementArray)
@@ -2085,6 +2091,7 @@ void Clay__CloseElement(void) {
     }
     Clay_LayoutElement *openLayoutElement = Clay__GetOpenLayoutElement();
     Clay_LayoutConfig *layoutConfig = &openLayoutElement->config.layout;
+    bool flow = openLayoutElement->config.layout.flow;
     bool elementHasClipHorizontal = openLayoutElement->config.clip.horizontal;
     bool elementHasClipVertical = openLayoutElement->config.clip.vertical;
     if (elementHasClipHorizontal || elementHasClipVertical || openLayoutElement->config.floating.attachTo != CLAY_ATTACH_TO_NONE) {
@@ -2106,7 +2113,11 @@ void Clay__CloseElement(void) {
             openLayoutElement->dimensions.height = CLAY__MAX(openLayoutElement->dimensions.height, child->dimensions.height + topBottomPadding);
             // Minimum size of child elements doesn't matter to clip containers as they can shrink and hide their contents
             if (!elementHasClipHorizontal) {
-                openLayoutElement->minDimensions.width += child->minDimensions.width;
+                if (flow) {
+                    openLayoutElement->minDimensions.width = CLAY__MAX(openLayoutElement->minDimensions.width, child->minDimensions.width + leftRightPadding);
+                } else {
+                    openLayoutElement->minDimensions.width += child->minDimensions.width;
+                }
             }
             if (!elementHasClipVertical) {
                 openLayoutElement->minDimensions.height = CLAY__MAX(openLayoutElement->minDimensions.height, child->minDimensions.height + topBottomPadding);
@@ -2129,7 +2140,11 @@ void Clay__CloseElement(void) {
             openLayoutElement->dimensions.width = CLAY__MAX(openLayoutElement->dimensions.width, child->dimensions.width + leftRightPadding);
             // Minimum size of child elements doesn't matter to clip containers as they can shrink and hide their contents
             if (!elementHasClipVertical) {
-                openLayoutElement->minDimensions.height += child->minDimensions.height;
+                if (flow) {
+                    openLayoutElement->minDimensions.height = CLAY__MAX(openLayoutElement->minDimensions.height, child->minDimensions.height + topBottomPadding);
+                } else {
+                    openLayoutElement->minDimensions.height += child->minDimensions.height;
+                }
             }
             if (!elementHasClipHorizontal) {
                 openLayoutElement->minDimensions.width = CLAY__MAX(openLayoutElement->minDimensions.width, child->minDimensions.width + leftRightPadding);
@@ -2340,7 +2355,7 @@ void Clay__ConfigureOpenElementPtr(const Clay_ElementDeclaration *declaration) {
         Clay_LayoutElement *hierarchicalParent = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&context->openLayoutElementStack, context->openLayoutElementStack.length - 2));
         if (hierarchicalParent) {
             uint32_t clipElementId = 0;
-            if (declaration->floating.attachTo == CLAY_ATTACH_TO_PARENT) {
+            if (declaration->floating.attachTo == CLAY_ATTACH_TO_PARENT || declaration->floating.attachTo == CLAY_ATTACH_TO_TRUNCATED_FLOW_ELEMENT) {
                 // Attach to the element's direct hierarchical parent
                 floatingConfig->parentId = hierarchicalParent->id;
                 if (context->openClipElementStack.length > 0) {
@@ -2500,6 +2515,11 @@ void Clay__SizeContainersAlongAxis(bool xAxis, float deltaTime, Clay__int32_tArr
             Clay_LayoutElementHashMapItem *parentItem = Clay__GetHashMapItem(floatingElementConfig->parentId);
             if (parentItem && parentItem != &Clay_LayoutElementHashMapItem_DEFAULT) {
                 Clay_LayoutElement *parentLayoutElement = parentItem->layoutElement;
+                if (rootElement->config.floating.attachTo == CLAY_ATTACH_TO_TRUNCATED_FLOW_ELEMENT && parentLayoutElement->truncatedFlowElementId) {
+                    floatingElementConfig->parentId = parentLayoutElement->truncatedFlowElementId;
+                    parentItem = Clay__GetHashMapItem(parentLayoutElement->truncatedFlowElementId);
+                    parentLayoutElement = parentItem->layoutElement;
+                }
                 switch (rootElement->config.layout.sizing.width.type) {
                     case CLAY__SIZING_TYPE_GROW: {
                         rootElement->dimensions.width = parentLayoutElement->dimensions.width;
@@ -2544,11 +2564,40 @@ void Clay__SizeContainersAlongAxis(bool xAxis, float deltaTime, Clay__int32_tArr
             bool sizingAlongAxis = (xAxis && parentLayoutConfig->layoutDirection == CLAY_LEFT_TO_RIGHT) || (!xAxis && parentLayoutConfig->layoutDirection == CLAY_TOP_TO_BOTTOM);
             resizableContainerBuffer.length = 0;
             float parentChildGap = parentLayoutConfig->childGap;
+            bool parentFlow = parentLayoutConfig->flow;
+            float flowBandwidth = 0, flowOffset = 0;
             bool isFirstChild = true;
+            int32_t childOffset = 0;
+            int32_t childOffsetNext = 0;
+            int32_t childOffsetEnd = 0;
 
-            for (int32_t childOffset = 0; childOffset < parent->children.length; childOffset++) {
+            for (; childOffset < parent->children.length; childOffset++) {
                 int32_t childElementIndex = parent->children.elements[childOffset];
                 Clay_LayoutElement *childElement = Clay_LayoutElementArray_Get(&context->layoutElements, childElementIndex);
+
+                if (childOffsetNext <= childOffset) {
+                    if (textElementsOut && childElement->isTextElement) {
+                        Clay__int32_tArray_Add(textElementsOut, childElementIndex);
+                    } else if (childElement->children.length > 0) {
+                        Clay__int32_tArray_Add(&bfsBuffer, childElementIndex);
+                    }
+
+                    if (aspectRatioElementsOut && childElement->config.aspectRatio.aspectRatio != 0) {
+                        Clay__int32_tArray_Add(aspectRatioElementsOut, childElementIndex);
+                    }
+                    childOffsetNext = childOffset + 1;
+                }
+
+                // Note: setting isFirstChild = false is skipped here
+                if (childElement->exiting) {
+                    continue;
+                }
+
+                int32_t resizableContainerBufferLengthBeforeThisChild = resizableContainerBuffer.length;
+                float innerContentSizeBeforeThisChild = innerContentSize;
+                int32_t growContainerCountBeforeThisChild = growContainerCount;
+                float totalPaddingAndChildGapsBeforeThisChild = totalPaddingAndChildGaps;
+
                 Clay_SizingAxis childSizing;
                 if (childElement->isTextElement) {
                     if (!xAxis && childElement->textConfig.wrapMode == CLAY_TEXT_WRAP_WORDS && childElement->textConfig.textElideMode == CLAY_TEXT_ELIDE_RIGHT) {
@@ -2561,21 +2610,6 @@ void Clay__SizeContainersAlongAxis(bool xAxis, float deltaTime, Clay__int32_tArr
                     childSizing = xAxis ? childElement->config.layout.sizing.width : childElement->config.layout.sizing.height;
                 }
                 float childSize = xAxis ? childElement->dimensions.width : childElement->dimensions.height;
-
-                if (textElementsOut && childElement->isTextElement) {
-                    Clay__int32_tArray_Add(textElementsOut, childElementIndex);
-                } else if (childElement->children.length > 0) {
-                    Clay__int32_tArray_Add(&bfsBuffer, childElementIndex);
-                }
-
-                if (!childElement->isTextElement && aspectRatioElementsOut && childElement->config.aspectRatio.aspectRatio != 0) {
-                    Clay__int32_tArray_Add(aspectRatioElementsOut, childElementIndex);
-                }
-
-                // Note: setting isFirstChild = false is skipped here
-                if (childElement->exiting) {
-                    continue;
-                }
 
                 if (childSizing.type != CLAY__SIZING_TYPE_PERCENT
                     && childSizing.type != CLAY__SIZING_TYPE_FIXED
@@ -2597,162 +2631,242 @@ void Clay__SizeContainersAlongAxis(bool xAxis, float deltaTime, Clay__int32_tArr
                 } else {
                     innerContentSize = CLAY__MAX(childSize, innerContentSize);
                 }
-                isFirstChild = false;
-            }
 
-            // Expand percentage containers to size
-            for (int32_t childOffset = 0; childOffset < parent->children.length; childOffset++) {
-                int32_t childElementIndex = parent->children.elements[childOffset];
-                Clay_LayoutElement *childElement = Clay_LayoutElementArray_Get(&context->layoutElements, childElementIndex);
-                if (childElement->isTextElement) {
+                bool breakFlow = parentFlow && sizingAlongAxis && innerContentSize > parentSize - parentPadding;
+
+                if (breakFlow && (isFirstChild || childElement->breakFlowOffset != 0.f)) {
+                    childOffsetEnd = childOffset + 1;
+                    float flowStep = (!xAxis ? childElement->dimensions.width : childElement->dimensions.height) + parentChildGap;
+                    *(!xAxis ? &parent->dimensions.width : &parent->dimensions.height) += flowStep;
+                    flowOffset += flowStep;
+                    flowBandwidth = 0;
+                    resizableContainerBuffer.length = 0;
+                    innerContentSize = 0;
+                    growContainerCount = 0;
+                    totalPaddingAndChildGaps = parentPadding;
+                    isFirstChild = false;
+                    if (childOffset < parent->children.length - 1) {
+                        Clay_LayoutElementArray_Get(&context->layoutElements, parent->children.elements[childOffset + 1])->breakFlowOffset = flowOffset;
+                    }
+                    if (parent->config.layout.sizing.height.type == CLAY__SIZING_TYPE_FIXED &&
+                            flowOffset + flowBandwidth > parent->config.layout.sizing.height.size.minMax.max) {
+                        parent->children.length = CLAY__MAX(childOffset, 0);
+                        if (parent->children.length) {
+                            Clay_LayoutElement *truncatedFlowElement = Clay_LayoutElementArray_Get(&context->layoutElements, parent->children.elements[parent->children.length - 1]);
+                            parent->truncatedFlowElementId = truncatedFlowElement->id;
+                        }
+                        --childOffset;
+                    }
                     continue;
                 }
-                Clay_SizingAxis childSizing = xAxis ? childElement->config.layout.sizing.width : childElement->config.layout.sizing.height;
-                float *childSize = xAxis ? &childElement->dimensions.width : &childElement->dimensions.height;
-                if (childSizing.type == CLAY__SIZING_TYPE_PERCENT) {
-                    *childSize = (parentSize - totalPaddingAndChildGaps) * childSizing.size.percent;
-                    if (sizingAlongAxis) {
-                        innerContentSize += *childSize;
-                    }
-                    Clay__UpdateAspectRatioBox(childElement);
-                }
-            }
 
-            if (sizingAlongAxis) {
-                float sizeToDistribute = parentSize - parentPadding - innerContentSize;
-                // The content is too large, compress the children as much as possible
-                if (sizeToDistribute < 0) {
-                    // If the parent clips content in this axis direction, don't compress children, just leave them alone
-                    if (((xAxis && parent->config.clip.horizontal) || (!xAxis && parent->config.clip.vertical))) {
+                isFirstChild = false;
+
+                if (!breakFlow) {
+                    if (sizingAlongAxis) {
+                        flowBandwidth = CLAY__MAX(flowBandwidth, !xAxis ? childElement->dimensions.width : childElement->dimensions.height);
+                        if (parentFlow && parent->config.layout.sizing.height.type == CLAY__SIZING_TYPE_FIXED &&
+                                flowOffset + flowBandwidth > parent->config.layout.sizing.height.size.minMax.max) {
+                            parent->children.length = CLAY__MAX(childOffset, 0);
+                            if (parent->children.length) {
+                                Clay_LayoutElement *truncatedFlowElement = Clay_LayoutElementArray_Get(&context->layoutElements, parent->children.elements[parent->children.length - 1]);
+                                parent->truncatedFlowElementId = truncatedFlowElement->id;
+                            }
+                            --childOffset;
+                        }
+                    }
+                    if (childOffset < parent->children.length - 1) {
                         continue;
                     }
-                    // Scrolling containers preferentially compress before others
-                    while (sizeToDistribute < -CLAY__EPSILON && resizableContainerBuffer.length > 0) {
-                        float largest = 0;
-                        float secondLargest = 0;
-                        float widthToAdd = sizeToDistribute;
-                        for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
-                            Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
-                            float childSize = xAxis ? child->dimensions.width : child->dimensions.height;
-                            if (Clay__FloatEqual(childSize, largest)) { continue; }
-                            if (childSize > largest) {
-                                secondLargest = largest;
-                                largest = childSize;
-                            }
-                            if (childSize < largest) {
-                                secondLargest = CLAY__MAX(secondLargest, childSize);
-                                widthToAdd = secondLargest - largest;
-                            }
-                        }
+                }
 
-                        widthToAdd = CLAY__MAX(widthToAdd, sizeToDistribute / resizableContainerBuffer.length);
+                int32_t childOffsetStart = childOffsetEnd;
 
-                        for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
-                            Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
-                            float *childSize = xAxis ? &child->dimensions.width : &child->dimensions.height;
-                            float minSize = xAxis ? child->minDimensions.width : child->minDimensions.height;
-                            float previousWidth = *childSize;
-                            if (Clay__FloatEqual(*childSize, largest)) {
-                                *childSize += widthToAdd;
-                                if (*childSize <= minSize) {
-                                    *childSize = minSize;
-                                    Clay__int32_tArray_RemoveSwapback(&resizableContainerBuffer, childIndex--);
-                                }
-                                sizeToDistribute -= (*childSize - previousWidth);
-                            }
-                        }
+                if (breakFlow) {
+                    resizableContainerBuffer.length = resizableContainerBufferLengthBeforeThisChild;
+                    childOffsetEnd = childOffset;
+                    innerContentSize = innerContentSizeBeforeThisChild;
+                    growContainerCount = growContainerCountBeforeThisChild;
+                    totalPaddingAndChildGaps = totalPaddingAndChildGapsBeforeThisChild;
+                } else {
+                    childOffsetEnd = childOffset + 1;
+                }
+
+                // Expand percentage containers to size
+                for (int32_t childOffs = childOffsetStart; childOffs < childOffsetEnd; childOffs++) {
+                    int32_t childElementIdx = parent->children.elements[childOffs];
+                    Clay_LayoutElement *childEl = Clay_LayoutElementArray_Get(&context->layoutElements, childElementIdx);
+                    if (childEl->isTextElement) {
+                        continue;
                     }
-                // The content is too small, allow SIZING_GROW containers to expand
-                } else if (sizeToDistribute > 0 && growContainerCount > 0) {
-                    for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
-                        Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
-                        Clay__SizingType childSizing;
-                        if (child->isTextElement) {
-                            if (!xAxis && child->textConfig.wrapMode == CLAY_TEXT_WRAP_WORDS && child->textConfig.textElideMode == CLAY_TEXT_ELIDE_RIGHT) {
-                                childSizing = CLAY__SIZING_TYPE_GROW;
-                            } else {
-                                childSizing = CLAY__SIZING_TYPE_FIT;
-                            }
-                        } else {
-                            childSizing = xAxis ? child->config.layout.sizing.width.type : child->config.layout.sizing.height.type;
+                    Clay_SizingAxis childSz = xAxis ? childEl->config.layout.sizing.width : childEl->config.layout.sizing.height;
+                    float *childSizePtr = xAxis ? &childEl->dimensions.width : &childEl->dimensions.height;
+                    if (childSizing.type == CLAY__SIZING_TYPE_PERCENT) {
+                        *childSizePtr = (parentSize - totalPaddingAndChildGaps) * childSz.size.percent;
+                        if (sizingAlongAxis) {
+                            innerContentSize += *childSizePtr;
                         }
-                        if (childSizing != CLAY__SIZING_TYPE_GROW) {
-                            Clay__int32_tArray_RemoveSwapback(&resizableContainerBuffer, childIndex--);
-                        }
-                    }
-                    while (sizeToDistribute > CLAY__EPSILON && resizableContainerBuffer.length > 0) {
-                        float smallest = CLAY__MAXFLOAT;
-                        float secondSmallest = CLAY__MAXFLOAT;
-                        float widthToAdd = sizeToDistribute;
-                        for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
-                            Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
-                            float childSize = xAxis ? child->dimensions.width : child->dimensions.height;
-                            if (Clay__FloatEqual(childSize, smallest)) { continue; }
-                            if (childSize < smallest) {
-                                secondSmallest = smallest;
-                                smallest = childSize;
-                            }
-                            if (childSize > smallest) {
-                                secondSmallest = CLAY__MIN(secondSmallest, childSize);
-                                widthToAdd = secondSmallest - smallest;
-                            }
-                        }
-
-                        widthToAdd = CLAY__MIN(widthToAdd, sizeToDistribute / resizableContainerBuffer.length);
-
-                        for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
-                            Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
-                            float *childSize = xAxis ? &child->dimensions.width : &child->dimensions.height;
-                            float maxSize;
-                            if (child->isTextElement) {
-                                float lineHeight = child->textConfig.lineHeight > 0 ? (float)child->textConfig.lineHeight : child->textElementData.preferredDimensions.height;
-                                if (!xAxis && child->textConfig.wrapMode == CLAY_TEXT_WRAP_WORDS && child->textConfig.textElideMode == CLAY_TEXT_ELIDE_RIGHT) {
-                                    maxSize = lineHeight * (float)child->textElementData.wrappedLines.length;
-                                } else {
-                                    maxSize = xAxis ? child->textElementData.preferredDimensions.width : lineHeight;
-                                }
-                            } else {
-                                maxSize = xAxis ? child->config.layout.sizing.width.size.minMax.max : child->config.layout.sizing.height.size.minMax.max;
-                            }
-                            float previousWidth = *childSize;
-                            if (Clay__FloatEqual(*childSize, smallest)) {
-                                *childSize += widthToAdd;
-                                if (*childSize >= maxSize) {
-                                    *childSize = maxSize;
-                                    Clay__int32_tArray_RemoveSwapback(&resizableContainerBuffer, childIndex--);
-                                }
-                                sizeToDistribute -= (*childSize - previousWidth);
-                            }
-                        }
+                        Clay__UpdateAspectRatioBox(childEl);
                     }
                 }
-            // Sizing along the non layout axis ("off axis")
-            } else {
-                for (int32_t childOffset = 0; childOffset < resizableContainerBuffer.length; childOffset++) {
-                    Clay_LayoutElement *childElement = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childOffset));
-                    Clay_SizingAxis childSizing;
-                    if (childElement->isTextElement) {
-                        if (!xAxis && childElement->textConfig.wrapMode == CLAY_TEXT_WRAP_WORDS && childElement->textConfig.textElideMode == CLAY_TEXT_ELIDE_RIGHT) {
-                            childSizing = CLAY__INIT(Clay_SizingAxis) { .size.minMax.max = CLAY__MAXFLOAT, .type = CLAY__SIZING_TYPE_GROW };
-                        } else {
-                            float lineHeight = childElement->textConfig.lineHeight > 0 ? (float)childElement->textConfig.lineHeight : childElement->textElementData.preferredDimensions.height;
-                            childSizing = CLAY__INIT(Clay_SizingAxis) { .size.minMax.max = xAxis ? childElement->textElementData.preferredDimensions.width : lineHeight, .type = CLAY__SIZING_TYPE_FIT };
-                        }
-                    } else {
-                        childSizing = xAxis ? childElement->config.layout.sizing.width : childElement->config.layout.sizing.height;
-                    }
-                    float minSize = xAxis ? childElement->minDimensions.width : childElement->minDimensions.height;
-                    float *childSize = xAxis ? &childElement->dimensions.width : &childElement->dimensions.height;
 
-                    float maxSize = parentSize - parentPadding;
-                    // If we're laying out the children of a scroll panel, grow containers expand to the size of the inner content, not the outer container
-                    if (((xAxis && parent->config.clip.horizontal) || (!xAxis && parent->config.clip.vertical))) {
-                        maxSize = CLAY__MAX(maxSize, innerContentSize);
+                if (sizingAlongAxis) {
+                    float sizeToDistribute = parentSize - parentPadding - innerContentSize;
+                    // The content is too large, compress the children as much as possible
+                    if (sizeToDistribute < 0) {
+                        // If the parent clips content in this axis direction, don't compress children, just leave them alone
+                        if (((xAxis && parent->config.clip.horizontal) || (!xAxis && parent->config.clip.vertical))) {
+                            continue;
+                        }
+                        // Scrolling containers preferentially compress before others
+                        while (sizeToDistribute < -CLAY__EPSILON && resizableContainerBuffer.length > 0) {
+                            float largest = 0;
+                            float secondLargest = 0;
+                            float widthToAdd = sizeToDistribute;
+                            for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
+                                Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
+                                float childSz = xAxis ? child->dimensions.width : child->dimensions.height;
+                                if (Clay__FloatEqual(childSz, largest)) { continue; }
+                                if (childSz > largest) {
+                                    secondLargest = largest;
+                                    largest = childSz;
+                                }
+                                if (childSz < largest) {
+                                    secondLargest = CLAY__MAX(secondLargest, childSz);
+                                    widthToAdd = secondLargest - largest;
+                                }
+                            }
+
+                            widthToAdd = CLAY__MAX(widthToAdd, sizeToDistribute / resizableContainerBuffer.length);
+
+                            for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
+                                Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
+                                float *childSizePtr = xAxis ? &child->dimensions.width : &child->dimensions.height;
+                                float minSize = xAxis ? child->minDimensions.width : child->minDimensions.height;
+                                float previousWidth = *childSizePtr;
+                                if (Clay__FloatEqual(*childSizePtr, largest)) {
+                                    *childSizePtr += widthToAdd;
+                                    if (*childSizePtr <= minSize) {
+                                        *childSizePtr = minSize;
+                                        Clay__int32_tArray_RemoveSwapback(&resizableContainerBuffer, childIndex--);
+                                    }
+                                    sizeToDistribute -= (*childSizePtr - previousWidth);
+                                }
+                            }
+                        }
+                    // The content is too small, allow SIZING_GROW containers to expand
+                    } else if (sizeToDistribute > 0 && growContainerCount > 0) {
+                        for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
+                            Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
+                            Clay__SizingType childSz;
+                            if (child->isTextElement) {
+                                if (!xAxis && child->textConfig.wrapMode == CLAY_TEXT_WRAP_WORDS && child->textConfig.textElideMode == CLAY_TEXT_ELIDE_RIGHT) {
+                                    childSz = CLAY__SIZING_TYPE_GROW;
+                                } else {
+                                    childSz = CLAY__SIZING_TYPE_FIT;
+                                }
+                            } else {
+                                childSz = xAxis ? child->config.layout.sizing.width.type : child->config.layout.sizing.height.type;
+                            }
+                            if (childSz != CLAY__SIZING_TYPE_GROW) {
+                                Clay__int32_tArray_RemoveSwapback(&resizableContainerBuffer, childIndex--);
+                            }
+                        }
+                        while (sizeToDistribute > CLAY__EPSILON && resizableContainerBuffer.length > 0) {
+                            float smallest = CLAY__MAXFLOAT;
+                            float secondSmallest = CLAY__MAXFLOAT;
+                            float widthToAdd = sizeToDistribute;
+                            for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
+                                Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
+                                float childSz = xAxis ? child->dimensions.width : child->dimensions.height;
+                                if (Clay__FloatEqual(childSz, smallest)) { continue; }
+                                if (childSz < smallest) {
+                                    secondSmallest = smallest;
+                                    smallest = childSz;
+                                }
+                                if (childSz > smallest) {
+                                    secondSmallest = CLAY__MIN(secondSmallest, childSz);
+                                    widthToAdd = secondSmallest - smallest;
+                                }
+                            }
+
+                            widthToAdd = CLAY__MIN(widthToAdd, sizeToDistribute / resizableContainerBuffer.length);
+
+                            for (int childIndex = 0; childIndex < resizableContainerBuffer.length; childIndex++) {
+                                Clay_LayoutElement *child = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childIndex));
+                                float *childSizePtr = xAxis ? &child->dimensions.width : &child->dimensions.height;
+                                float maxSize;
+                                if (child->isTextElement) {
+                                    float lineHeight = child->textConfig.lineHeight > 0 ? (float)child->textConfig.lineHeight : child->textElementData.preferredDimensions.height;
+                                    if (!xAxis && child->textConfig.wrapMode == CLAY_TEXT_WRAP_WORDS && child->textConfig.textElideMode == CLAY_TEXT_ELIDE_RIGHT) {
+                                        maxSize = lineHeight * (float)child->textElementData.wrappedLines.length;
+                                    } else {
+                                        maxSize = xAxis ? child->textElementData.preferredDimensions.width : lineHeight;
+                                    }
+                                } else {
+                                    maxSize = xAxis ? child->config.layout.sizing.width.size.minMax.max : child->config.layout.sizing.height.size.minMax.max;
+                                }
+                                float previousWidth = *childSizePtr;
+                                if (Clay__FloatEqual(*childSizePtr, smallest)) {
+                                    *childSizePtr += widthToAdd;
+                                    if (*childSizePtr >= maxSize) {
+                                        *childSizePtr = maxSize;
+                                        Clay__int32_tArray_RemoveSwapback(&resizableContainerBuffer, childIndex--);
+                                    }
+                                    sizeToDistribute -= (*childSizePtr - previousWidth);
+                                }
+                            }
+                        }
                     }
-                    if (childSizing.type == CLAY__SIZING_TYPE_GROW) {
-                        *childSize = CLAY__MIN(maxSize, childSizing.size.minMax.max);
+                // Sizing along the non layout axis ("off axis")
+                } else {
+                    for (int32_t childOffs = 0; childOffs < resizableContainerBuffer.length; childOffs++) {
+                        Clay_LayoutElement *childEl = Clay_LayoutElementArray_Get(&context->layoutElements, Clay__int32_tArray_GetValue(&resizableContainerBuffer, childOffs));
+                        Clay_SizingAxis childSz;
+                        if (childEl->isTextElement) {
+                            if (!xAxis && childEl->textConfig.wrapMode == CLAY_TEXT_WRAP_WORDS && childEl->textConfig.textElideMode == CLAY_TEXT_ELIDE_RIGHT) {
+                                childSz = CLAY__INIT(Clay_SizingAxis) { .size.minMax.max = CLAY__MAXFLOAT, .type = CLAY__SIZING_TYPE_GROW };
+                            } else {
+                                float lineHeight = childEl->textConfig.lineHeight > 0 ? (float)childEl->textConfig.lineHeight : childEl->textElementData.preferredDimensions.height;
+                                childSz = CLAY__INIT(Clay_SizingAxis) { .size.minMax.max = xAxis ? childEl->textElementData.preferredDimensions.width : lineHeight, .type = CLAY__SIZING_TYPE_FIT };
+                            }
+                        } else {
+                            childSz = xAxis ? childEl->config.layout.sizing.width : childEl->config.layout.sizing.height;
+                        }
+                        float minSize = xAxis ? childEl->minDimensions.width : childEl->minDimensions.height;
+                        float *childSizePtr = xAxis ? &childEl->dimensions.width : &childEl->dimensions.height;
+
+                        float maxSize = parentSize - parentPadding;
+                        // If we're laying out the children of a scroll panel, grow containers expand to the size of the inner content, not the outer container
+                        if (((xAxis && parent->config.clip.horizontal) || (!xAxis && parent->config.clip.vertical))) {
+                            maxSize = CLAY__MAX(maxSize, innerContentSize);
+                        }
+                        if (childSz.type == CLAY__SIZING_TYPE_GROW) {
+                            *childSizePtr = CLAY__MIN(maxSize, childSz.size.minMax.max);
+                        }
+                        *childSizePtr = CLAY__MAX(minSize, CLAY__MIN(*childSizePtr, maxSize));
                     }
-                    *childSize = CLAY__MAX(minSize, CLAY__MIN(*childSize, maxSize));
+                }
+
+                if (breakFlow) {
+                    flowOffset += flowBandwidth + parentChildGap;
+                    *(!xAxis ? &parent->dimensions.width : &parent->dimensions.height) += flowBandwidth + parentChildGap;
+                    childElement->breakFlowOffset = flowOffset;
+                    flowBandwidth = 0;
+                    resizableContainerBuffer.length = 0;
+                    innerContentSize = 0;
+                    growContainerCount = 0;
+                    totalPaddingAndChildGaps = parentPadding;
+                    --childOffset;
+                    if (parent->config.layout.sizing.height.type == CLAY__SIZING_TYPE_FIXED &&
+                            flowOffset + flowBandwidth > parent->config.layout.sizing.height.size.minMax.max) {
+                        parent->children.length = CLAY__MAX(childOffset, 0);
+                        if (parent->children.length) {
+                            Clay_LayoutElement *truncatedFlowElement = Clay_LayoutElementArray_Get(&context->layoutElements, parent->children.elements[parent->children.length - 1]);
+                            parent->truncatedFlowElementId = truncatedFlowElement->id;
+                        }
+                        --childOffset;
+                    }
                 }
             }
         }
@@ -3004,6 +3118,12 @@ void Clay__CalculateFinalLayout(float deltaTime, bool useStoredBoundingBoxes, bo
         Clay_LayoutElementHashMapItem *parentHashMapItem = Clay__GetHashMapItem(root->parentId);
         // Position root floating containers
         if (rootElement->config.floating.attachTo != CLAY_ATTACH_TO_NONE && parentHashMapItem) {
+            if (rootElement->config.floating.attachTo == CLAY_ATTACH_TO_TRUNCATED_FLOW_ELEMENT) {
+                if (rootElement->config.floating.parentId == root->parentId) {
+                    continue;
+                }
+                parentHashMapItem = Clay__GetHashMapItem(rootElement->config.floating.parentId);
+            }
             Clay_FloatingElementConfig *config = &rootElement->config.floating;
             Clay_Dimensions rootDimensions = rootElement->dimensions;
             Clay_BoundingBox parentBoundingBox = parentHashMapItem->boundingBox;
@@ -3451,14 +3571,18 @@ void Clay__CalculateFinalLayout(float deltaTime, bool useStoredBoundingBoxes, bo
                 scrollContainerData->contentSize = CLAY__INIT(Clay_Dimensions) {contentSizeCurrent.width + (float)(layoutConfig->padding.left + layoutConfig->padding.right), contentSizeCurrent.height + (float)(layoutConfig->padding.top + layoutConfig->padding.bottom) };
             }
 
+            float flowOffset = 0;
+            float onAxisStartChildOffset = layoutConfig->layoutDirection == CLAY_LEFT_TO_RIGHT ? currentElementTreeNode->nextChildOffset.x : currentElementTreeNode->nextChildOffset.y;
+
             // Add children to the DFS buffer
             dfsBuffer.length += currentElement->children.length;
             for (int32_t i = 0; i < currentElement->children.length; ++i) {
                 Clay_LayoutElement *childElement = Clay_LayoutElementArray_Get(&context->layoutElements, currentElement->children.elements[i]);
                 Clay_LayoutElementHashMapItem* childMapItem = Clay__GetHashMapItem(childElement->id);
+                flowOffset = CLAY__MAX(flowOffset, childElement->breakFlowOffset);
                 // Alignment along non layout axis
                 if (layoutConfig->layoutDirection == CLAY_LEFT_TO_RIGHT) {
-                    currentElementTreeNode->nextChildOffset.y = currentElement->config.layout.padding.top;
+                    currentElementTreeNode->nextChildOffset.y = currentElement->config.layout.padding.top + flowOffset;
                     float whiteSpaceAroundChild = currentElement->dimensions.height - (float)(layoutConfig->padding.top + layoutConfig->padding.bottom) - childElement->dimensions.height;
                     switch (layoutConfig->childAlignment.y) {
                         case CLAY_ALIGN_Y_TOP: break;
@@ -3466,12 +3590,20 @@ void Clay__CalculateFinalLayout(float deltaTime, bool useStoredBoundingBoxes, bo
                         case CLAY_ALIGN_Y_BOTTOM: currentElementTreeNode->nextChildOffset.y += whiteSpaceAroundChild; break;
                     }
                 } else {
-                    currentElementTreeNode->nextChildOffset.x = currentElement->config.layout.padding.left;
+                    currentElementTreeNode->nextChildOffset.x = currentElement->config.layout.padding.left + flowOffset;
                     float whiteSpaceAroundChild = currentElement->dimensions.width - (float)(layoutConfig->padding.left + layoutConfig->padding.right) - childElement->dimensions.width;
                     switch (layoutConfig->childAlignment.x) {
                         case CLAY_ALIGN_X_LEFT: break;
                         case CLAY_ALIGN_X_CENTER: currentElementTreeNode->nextChildOffset.x += whiteSpaceAroundChild / 2; break;
                         case CLAY_ALIGN_X_RIGHT: currentElementTreeNode->nextChildOffset.x += whiteSpaceAroundChild; break;
+                    }
+                }
+
+                if (childElement->breakFlowOffset != 0.f) {
+                    if (layoutConfig->layoutDirection == CLAY_LEFT_TO_RIGHT) {
+                        currentElementTreeNode->nextChildOffset.x = onAxisStartChildOffset;
+                    } else {
+                        currentElementTreeNode->nextChildOffset.y = onAxisStartChildOffset;
                     }
                 }
 
