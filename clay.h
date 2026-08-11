@@ -776,6 +776,10 @@ typedef struct Clay_ElementData {
     Clay_BoundingBox boundingBox;
     // Indicates whether an actual Element matched the provided ID or if the default struct was returned.
     bool found;
+    // Text, if it's a text element.
+    Clay_String text;
+    // Whether the text has been truncated due to elide.
+    bool truncated;
 } Clay_ElementData;
 
 // Used by renderers to determine specific handling for each render command.
@@ -5207,9 +5211,23 @@ Clay_ElementData Clay_GetElementData(Clay_ElementId id){
         return CLAY__INIT(Clay_ElementData) CLAY__DEFAULT_STRUCT;
     }
 
+    Clay_String text = CLAY__INIT(Clay_String){};
+    bool truncated = false;
+    if (item->layoutElement->isTextElement) {
+        Clay__WrappedTextLineArraySlice *lines = &item->layoutElement->textElementData.wrappedLines;
+        int32_t length = lines->length;
+        if (lines->length) {
+            Clay__WrappedTextLine *line = Clay__WrappedTextLineArraySlice_Get(lines, lines->length - 1);
+            truncated = line->part[1].text.length != 0;
+        }
+        text = item->layoutElement->textElementData.text;
+    }
+
     return CLAY__INIT(Clay_ElementData){
         .boundingBox = item->boundingBox,
-        .found = true
+        .found = true,
+        .text = text,
+        .truncated = truncated
     };
 }
 

@@ -2711,6 +2711,18 @@ A boolean representing whether or not the ID passed to [Clay_GetElementData](#cl
 
 ---
 
+**`.text`** - `Clay_String`
+
+Text string if it's a text element.
+
+---
+
+**`.truncated`** - `bool`
+
+Whether the text has been truncated due to elision.
+
+---
+
 ### Clay_PointerData
 
 ```C
